@@ -3,6 +3,7 @@
 #include <TFT_eSPI.h>
 #include "audio_player.h"
 #include "firebase_sync.h"
+#include "speech_stt.h"
 #include "battery_monitor.h"
 #include "ui_home.h"
 #include "ui_jawa.h"
@@ -136,6 +137,7 @@ void setup() {
   Serial.begin(115200);
   audio_init();
   battery_monitor_init();
+  speech_stt_init();
 
   // Inisialisasi Sinkronisasi Firebase Firestore & USB Telemetri
   firebase_sync_init();

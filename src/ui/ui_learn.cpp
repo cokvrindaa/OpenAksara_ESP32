@@ -2,6 +2,7 @@
 #include "ui_jawa.h"
 #include "ui_bali.h"
 #include "firebase_sync.h"
+#include "speech_stt.h"
 #include <stdio.h>
 #include <string.h>
 #include <esp_system.h>
@@ -128,6 +129,7 @@ static int current_target_item_idx = 0;
 // 8: Pengenalan Sandhangan Swara / Pangangge Suara (sebelum Lab Vokal)
 // 9: Memori Kartu Aksara
 // 10: Baca Kata Aksara
+// 11: Ucapkan Kata (Speech-to-Text INMP441 + Groq Whisper)
 // 7: Menu Pilih Mode Pembelajaran
 static int current_stage = 0;
 static int earned_xp = 0;
@@ -144,6 +146,7 @@ static lv_obj_t* view_mode_menu = nullptr;
 static lv_obj_t* view_vowel_intro = nullptr;
 static lv_obj_t* view_memory = nullptr;
 static lv_obj_t* view_readword = nullptr;
+static lv_obj_t* view_speak = nullptr;
 
 // Stage 0: Lesson Slide Tracker
 static int current_lesson_slide = 0;
@@ -162,6 +165,7 @@ static CardFlipCtx flip_ctx[4];
 static lv_timer_t* wrong_timer = nullptr;
 static int wrong_pair_indices[2] = { -1, -1 };
 static lv_timer_t* mem_timer = nullptr;
+static lv_timer_t* stt_poll_timer = nullptr;
 
 static void cancel_all_card_anims() {
   for (int i = 0; i < 4; i++) {
@@ -182,6 +186,11 @@ static void cancel_all_learn_timers() {
     lv_timer_delete(mem_timer);
     mem_timer = nullptr;
   }
+  if (stt_poll_timer) {
+    lv_timer_delete(stt_poll_timer);
+    stt_poll_timer = nullptr;
+  }
+  speech_stt_reset();
 }
 
 // Stage 1: Match Pairs Data
@@ -277,6 +286,22 @@ static lv_obj_t* guess_feedback_lbl = nullptr;
 static lv_obj_t* guess_action_btn = nullptr;
 static lv_obj_t* guess_action_lbl = nullptr;
 
+// Stage 11: Ucapkan Kata (Speech-to-Text via INMP441 + Groq Whisper)
+static int spk_word_idx = 0;
+static bool spk_passed = false;
+static bool spk_xp_claimed = false;
+static SpeechSttState spk_last_state = STT_IDLE;
+static lv_obj_t* spk_word_lbl = nullptr;
+static lv_obj_t* spk_meaning_lbl = nullptr;
+static lv_obj_t* spk_btn_mic = nullptr;
+static lv_obj_t* spk_btn_mic_lbl = nullptr;
+static lv_obj_t* spk_status_lbl = nullptr;
+static lv_obj_t* spk_sub_lbl = nullptr;
+static lv_obj_t* spk_vu_bar = nullptr;
+static lv_obj_t* spk_feedback_lbl = nullptr;
+static lv_obj_t* spk_btn_next = nullptr;
+static lv_obj_t* spk_btn_next_lbl = nullptr;
+
 // Forward declarations
 static void hide_all_stage_views();
 static void build_stage_lesson();
@@ -290,6 +315,7 @@ static void build_stage_mode_menu();
 static void build_stage_vowel_intro();
 static void build_stage_memory();
 static void build_stage_readword();
+static void build_stage_speak();
 static void show_stage(int stage);
 static void update_lesson_slide();
 static void render_mystery_card_content(lv_obj_t* parent, int card_idx);
@@ -505,6 +531,9 @@ static void prepare_session_stages() {
   for (int i = 0; i < 4; i++) ch[i] = active_item_indices[i];
   shuffle_ints(ch, 4);
   for (int i = 0; i < 4; i++) guess_choices[i] = ch[i];
+
+  // Stage 11: Ucapkan Kata (kata acak untuk latihan pelafalan)
+  spk_word_idx = rnd_n(20);
 }
 
 // ---------- Event: Tutup / Kembali & Mode Menu ----------
@@ -1817,11 +1846,11 @@ static void on_guess_action_click(lv_event_t* e) {
       lv_obj_set_style_text_color(guess_feedback_lbl, lv_color_hex(0xF87171), 0);
     }
 
-    lv_label_set_text(guess_action_lbl, "SELESAI " LV_SYMBOL_RIGHT);
+    lv_label_set_text(guess_action_lbl, "LANJUT " LV_SYMBOL_RIGHT);
     lv_obj_set_style_bg_color(guess_action_btn, lv_color_hex(0x22C55E), 0);
   } else {
     audio_play(SOUND_CLICK);
-    show_stage(6); // Pindah ke Stage Complete
+    show_stage(11); // Pindah ke Stage Ucapkan Kata (Speech-to-Text)
   }
 }
 
@@ -1999,7 +2028,7 @@ static void build_stage_complete() {
   lv_obj_set_style_border_width(stat2, 1, 0);
   lv_obj_clear_flag(stat2, LV_OBJ_FLAG_CLICKABLE);
 
-  lv_obj_t* lbl_acc = ui_make_label(stat2, LV_SYMBOL_OK " 8 Mode", &lv_font_montserrat_20, lv_color_hex(0x10B981));
+  lv_obj_t* lbl_acc = ui_make_label(stat2, LV_SYMBOL_OK " 9 Mode", &lv_font_montserrat_20, lv_color_hex(0x10B981));
   lv_obj_set_pos(lbl_acc, 12, 6);
   lv_obj_t* lbl_acc_sub = ui_make_label(stat2, "Tuntas Semua", &lv_font_montserrat_14, C_SUB);
   lv_obj_set_pos(lbl_acc_sub, 12, 32);
@@ -2429,6 +2458,338 @@ static void build_stage_readword() {
   lv_obj_center(next_lbl);
 }
 
+// ---------- Stage 11: Ucapkan Kata (Speech-to-Text INMP441 + Groq Whisper) ----------
+static void spk_set_mic_style(lv_color_t bg1, lv_color_t bg2, const char* txt) {
+  if (!spk_btn_mic || !spk_btn_mic_lbl) return;
+  lv_obj_set_style_bg_color(spk_btn_mic, bg1, 0);
+  lv_obj_set_style_bg_grad_color(spk_btn_mic, bg2, 0);
+  lv_label_set_text(spk_btn_mic_lbl, txt);
+  lv_obj_center(spk_btn_mic_lbl);
+}
+
+static void spk_refresh_word_ui() {
+  if (!spk_word_lbl || !spk_meaning_lbl) return;
+  const AksaraItem* items = get_current_items();
+  char word_ak[24];
+  snprintf(word_ak, sizeof(word_ak), "%s%s",
+           items[find_item_by_latin(WORD_BANK[spk_word_idx].syl1)].aksara,
+           items[find_item_by_latin(WORD_BANK[spk_word_idx].syl2)].aksara);
+  lv_label_set_text(spk_word_lbl, word_ak);
+  lv_obj_align(spk_word_lbl, LV_ALIGN_CENTER, 0, 10);
+
+  char mean_buf[48];
+  snprintf(mean_buf, sizeof(mean_buf), "Arti: %s", WORD_BANK[spk_word_idx].meaning);
+  lv_label_set_text(spk_meaning_lbl, mean_buf);
+  lv_obj_align(spk_meaning_lbl, LV_ALIGN_TOP_RIGHT, -14, 6);
+}
+
+static void on_spk_poll_timer(lv_timer_t* t) {
+  (void)t;
+  if (!view_speak || lv_obj_has_flag(view_speak, LV_OBJ_FLAG_HIDDEN) || !spk_btn_mic) return;
+
+  SpeechSttState st = speech_stt_get_state();
+
+  if (st == STT_RECORDING) {
+    if (spk_vu_bar) {
+      lv_bar_set_value(spk_vu_bar, speech_stt_get_level(), LV_ANIM_OFF);
+    }
+    if (spk_sub_lbl) {
+      char pbuf[32];
+      snprintf(pbuf, sizeof(pbuf), "Merekam: %d%%", speech_stt_get_progress());
+      lv_label_set_text(spk_sub_lbl, pbuf);
+    }
+  }
+
+  if (st == spk_last_state) return;
+  spk_last_state = st;
+
+  if (st == STT_CONNECTING) {
+    spk_set_mic_style(lv_color_hex(0xD97706), lv_color_hex(0xB45309), "HUBUNGKAN...");
+    if (spk_status_lbl) {
+      lv_label_set_text(spk_status_lbl, "Menghubungkan Groq...");
+      lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xF59E0B), 0);
+    }
+    if (spk_sub_lbl) {
+      lv_label_set_text(spk_sub_lbl, "Siapkan suara Anda...");
+      lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
+    }
+    if (spk_vu_bar) {
+      lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xF59E0B), LV_PART_INDICATOR);
+      lv_bar_set_value(spk_vu_bar, 0, LV_ANIM_OFF);
+    }
+    if (spk_feedback_lbl) {
+      lv_label_set_text(spk_feedback_lbl, "Menyiapkan koneksi Groq Whisper...");
+      lv_obj_set_style_text_color(spk_feedback_lbl, C_SUB, 0);
+    }
+  } else if (st == STT_RECORDING) {
+    spk_set_mic_style(lv_color_hex(0xEF4444), lv_color_hex(0xDC2626), "MEREKAM...");
+    if (spk_status_lbl) {
+      lv_label_set_text(spk_status_lbl, "Ucapkan kata sekarang!");
+      lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xF87171), 0);
+    }
+    if (spk_vu_bar) {
+      lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xEF4444), LV_PART_INDICATOR);
+    }
+    if (spk_feedback_lbl) {
+      lv_label_set_text(spk_feedback_lbl, "Bicara jelas ke arah mikrofon (2.5 dtk)");
+      lv_obj_set_style_text_color(spk_feedback_lbl, lv_color_hex(0xF59E0B), 0);
+    }
+  } else if (st == STT_PROCESSING) {
+    spk_set_mic_style(lv_color_hex(0x9333EA), lv_color_hex(0x7E22CE), "MEMERIKSA...");
+    if (spk_status_lbl) {
+      lv_label_set_text(spk_status_lbl, "Memproses ucapan...");
+      lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xC084FC), 0);
+    }
+    if (spk_sub_lbl) {
+      lv_label_set_text(spk_sub_lbl, "Menunggu hasil Groq...");
+      lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
+    }
+    if (spk_vu_bar) {
+      lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xA855F7), LV_PART_INDICATOR);
+      lv_bar_set_value(spk_vu_bar, 100, LV_ANIM_OFF);
+    }
+  } else if (st == STT_DONE) {
+    spk_set_mic_style(lv_color_hex(0xEC4899), lv_color_hex(0xDB2777), LV_SYMBOL_AUDIO " UCAPKAN LAGI");
+    char spoken[160];
+    speech_stt_get_text(spoken, sizeof(spoken));
+    bool matched = speech_stt_match_word(spoken, WORD_BANK[spk_word_idx].syl1, WORD_BANK[spk_word_idx].syl2);
+
+    char heard_buf[180];
+    snprintf(heard_buf, sizeof(heard_buf), "Terdengar: \"%s\"", spoken);
+    if (spk_status_lbl) {
+      lv_label_set_text(spk_status_lbl, heard_buf);
+      lv_obj_set_style_text_color(spk_status_lbl, matched ? lv_color_hex(0x4ADE80) : lv_color_hex(0xF87171), 0);
+    }
+
+    if (matched) {
+      audio_play(SOUND_SUCCESS);
+      spk_passed = true;
+      if (!spk_xp_claimed) {
+        spk_xp_claimed = true;
+        add_xp(20);
+      }
+      if (spk_sub_lbl) {
+        char ok_sub[48];
+        snprintf(ok_sub, sizeof(ok_sub), LV_SYMBOL_OK " Cocok: %s", WORD_BANK[spk_word_idx].word_display);
+        lv_label_set_text(spk_sub_lbl, ok_sub);
+        lv_obj_set_style_text_color(spk_sub_lbl, lv_color_hex(0x4ADE80), 0);
+      }
+      if (spk_vu_bar) {
+        lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0x22C55E), LV_PART_INDICATOR);
+        lv_bar_set_value(spk_vu_bar, 100, LV_ANIM_OFF);
+      }
+      if (spk_feedback_lbl) {
+        lv_label_set_text(spk_feedback_lbl, LV_SYMBOL_OK " Benar! Pelafalan tepat (+20 XP)");
+        lv_obj_set_style_text_color(spk_feedback_lbl, lv_color_hex(0x4ADE80), 0);
+      }
+      if (spk_btn_next && spk_btn_next_lbl) {
+        lv_obj_set_style_bg_color(spk_btn_next, lv_color_hex(0x22C55E), 0);
+        lv_obj_set_style_bg_grad_color(spk_btn_next, lv_color_hex(0x16A34A), 0);
+        lv_label_set_text(spk_btn_next_lbl, "SELESAI " LV_SYMBOL_RIGHT);
+        lv_obj_center(spk_btn_next_lbl);
+      }
+    } else {
+      audio_play(SOUND_ERROR);
+      if (spk_sub_lbl) {
+        char hint_sub[48];
+        snprintf(hint_sub, sizeof(hint_sub), "Target: %s", WORD_BANK[spk_word_idx].word_display);
+        lv_label_set_text(spk_sub_lbl, hint_sub);
+        lv_obj_set_style_text_color(spk_sub_lbl, lv_color_hex(0xF59E0B), 0);
+      }
+      if (spk_vu_bar) {
+        lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xEC4899), LV_PART_INDICATOR);
+        lv_bar_set_value(spk_vu_bar, 0, LV_ANIM_OFF);
+      }
+      if (spk_feedback_lbl) {
+        lv_label_set_text(spk_feedback_lbl, LV_SYMBOL_CLOSE " Belum cocok! Coba ucapkan lagi");
+        lv_obj_set_style_text_color(spk_feedback_lbl, lv_color_hex(0xF87171), 0);
+      }
+    }
+  } else if (st == STT_ERROR) {
+    spk_set_mic_style(lv_color_hex(0xEC4899), lv_color_hex(0xDB2777), LV_SYMBOL_AUDIO " COBA LAGI");
+    audio_play(SOUND_ERROR);
+    char err_buf[96];
+    speech_stt_get_error(err_buf, sizeof(err_buf));
+    if (spk_status_lbl) {
+      lv_label_set_text(spk_status_lbl, err_buf);
+      lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xF87171), 0);
+    }
+    if (spk_sub_lbl) {
+      lv_label_set_text(spk_sub_lbl, "Cek Wi-Fi & GROQ_API_KEY");
+      lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
+    }
+    if (spk_vu_bar) {
+      lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xEF4444), LV_PART_INDICATOR);
+      lv_bar_set_value(spk_vu_bar, 0, LV_ANIM_OFF);
+    }
+    if (spk_feedback_lbl) {
+      lv_label_set_text(spk_feedback_lbl, LV_SYMBOL_CLOSE " Gagal STT! Coba lagi atau Lewati");
+      lv_obj_set_style_text_color(spk_feedback_lbl, lv_color_hex(0xF87171), 0);
+    }
+  }
+}
+
+static void on_spk_mic_click(lv_event_t* e) {
+  (void)e;
+  if (speech_stt_is_busy_or_pending()) return;
+
+  if (!firebase_sync_is_connected()) {
+    audio_play(SOUND_ERROR);
+    ui_show_toast("Hubungkan Wi-Fi terlebih dahulu untuk fitur suara!");
+    if (spk_status_lbl) {
+      lv_label_set_text(spk_status_lbl, "Wi-Fi belum terhubung!");
+      lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xF87171), 0);
+    }
+    return;
+  }
+
+  // Jangan putar SOUND_CLICK agar speaker tidak masuk ke mikrofon saat mulai rekam
+  const char* prompt =
+      "Kata aksara Jawa Bali: baca, mata, naga, raja, kaca, saya, daya, lara, "
+      "pada, jala, wana, gaya, hana, cara, tala, bata, mana, sapa, kaya, nama.";
+  speech_stt_start(prompt);
+}
+
+static void on_spk_change_word_click(lv_event_t* e) {
+  (void)e;
+  if (speech_stt_is_busy_or_pending()) return;
+
+  audio_play(SOUND_NODE);
+  int next_idx;
+  do {
+    next_idx = rnd_n(20);
+  } while (next_idx == spk_word_idx);
+  spk_word_idx = next_idx;
+  spk_passed = false;
+  spk_last_state = STT_IDLE;
+  speech_stt_reset();
+
+  spk_refresh_word_ui();
+  spk_set_mic_style(lv_color_hex(0xEC4899), lv_color_hex(0xDB2777), LV_SYMBOL_AUDIO " MULAI BICARA");
+  if (spk_status_lbl) {
+    lv_label_set_text(spk_status_lbl, firebase_sync_is_connected() ? "Tekan tombol lalu ucapkan" : "Wi-Fi belum terhubung");
+    lv_obj_set_style_text_color(spk_status_lbl, firebase_sync_is_connected() ? C_TEXT : lv_color_hex(0xF59E0B), 0);
+  }
+  if (spk_sub_lbl) {
+    lv_label_set_text(spk_sub_lbl, "Durasi rekam: 2.5 detik");
+    lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
+  }
+  if (spk_vu_bar) {
+    lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xEC4899), LV_PART_INDICATOR);
+    lv_bar_set_value(spk_vu_bar, 0, LV_ANIM_OFF);
+  }
+  if (spk_feedback_lbl) {
+    lv_label_set_text(spk_feedback_lbl, "Ucapkan kata aksara di atas (2.5 dtk)");
+    lv_obj_set_style_text_color(spk_feedback_lbl, C_SUB, 0);
+  }
+}
+
+static void on_spk_next_click(lv_event_t* e) {
+  (void)e;
+  speech_stt_reset();
+  audio_play(SOUND_CLICK);
+  show_stage(6); // Selesai!
+}
+
+static void build_stage_speak() {
+  if (view_speak) {
+    lv_obj_clean(view_speak);
+  } else {
+    view_speak = lv_obj_create(content_cont);
+    lv_obj_remove_style_all(view_speak);
+    lv_obj_set_size(view_speak, 480, 276);
+    lv_obj_clear_flag(view_speak, LV_OBJ_FLAG_SCROLLABLE);
+  }
+
+  spk_passed = false;
+  spk_xp_claimed = false;
+  spk_last_state = STT_IDLE;
+  speech_stt_reset();
+
+  // Header judul + tombol ganti kata
+  lv_obj_t* title = ui_make_label(view_speak, "Ucapkan Kata Aksara", &lv_font_montserrat_20, C_TEXT);
+  lv_obj_set_pos(title, 18, 6);
+
+  lv_obj_t* btn_chg = ui_make_card(view_speak, 356, 4, 106, 30, C_CARD, C_CARD, 10);
+  lv_obj_set_style_border_color(btn_chg, lv_color_hex(0x38BDF8), 0);
+  lv_obj_set_style_border_width(btn_chg, 1, 0);
+  ui_set_pressed(btn_chg, C_CARD_PR, C_CARD_PR);
+  lv_obj_add_event_cb(btn_chg, on_spk_change_word_click, LV_EVENT_CLICKED, NULL);
+  lv_obj_t* chg_lbl = ui_make_label(btn_chg, LV_SYMBOL_REFRESH " Ganti", &lv_font_montserrat_14, lv_color_hex(0x38BDF8));
+  lv_obj_center(chg_lbl);
+
+  // Kartu kata aksara yang harus diucapkan
+  lv_obj_t* word_card = ui_make_card(view_speak, 18, 38, 444, 88, C_CARD, C_CARD, 16);
+  lv_obj_set_style_border_color(word_card, lv_color_hex(0x2A3245), 0);
+  lv_obj_set_style_border_width(word_card, 1, 0);
+  lv_obj_clear_flag(word_card, LV_OBJ_FLAG_CLICKABLE);
+
+  lv_obj_t* q_lbl = ui_make_label(word_card, "Baca aksara ini dengan bersuara:", &lv_font_montserrat_14, C_SUB);
+  lv_obj_set_pos(q_lbl, 14, 6);
+
+  spk_meaning_lbl = ui_make_label(word_card, "", &lv_font_montserrat_14, lv_color_hex(0xF59E0B));
+  spk_word_lbl = ui_make_label(word_card, "", get_current_font_jumbo(), C_TEXT);
+  spk_refresh_word_ui();
+
+  // Tombol Rekam Mic (kiri)
+  spk_btn_mic = ui_make_card(view_speak, 18, 134, 198, 68, lv_color_hex(0xEC4899), lv_color_hex(0xDB2777), 14);
+  ui_set_pressed(spk_btn_mic, lv_color_hex(0xBE185D), lv_color_hex(0xBE185D));
+  lv_obj_add_event_cb(spk_btn_mic, on_spk_mic_click, LV_EVENT_CLICKED, NULL);
+  spk_btn_mic_lbl = ui_make_label(spk_btn_mic, LV_SYMBOL_AUDIO " MULAI BICARA", &lv_font_montserrat_14, lv_color_hex(0xFFFFFF));
+  lv_obj_center(spk_btn_mic_lbl);
+
+  // Panel Status & Live VU Meter (kanan)
+  lv_obj_t* st_card = ui_make_card(view_speak, 226, 134, 236, 68, C_CARD, C_CARD, 14);
+  lv_obj_set_style_border_color(st_card, lv_color_hex(0x2A3245), 0);
+  lv_obj_set_style_border_width(st_card, 1, 0);
+  lv_obj_clear_flag(st_card, LV_OBJ_FLAG_CLICKABLE);
+
+  bool wifi_ok = firebase_sync_is_connected();
+  spk_status_lbl = ui_make_label(st_card, wifi_ok ? "Tekan tombol lalu ucapkan" : "Wi-Fi belum terhubung",
+                                 &lv_font_montserrat_14, wifi_ok ? C_TEXT : lv_color_hex(0xF59E0B));
+  lv_obj_set_pos(spk_status_lbl, 12, 8);
+  lv_obj_set_width(spk_status_lbl, 212);
+  lv_label_set_long_mode(spk_status_lbl, LV_LABEL_LONG_DOT);
+
+  spk_vu_bar = lv_bar_create(st_card);
+  lv_obj_set_pos(spk_vu_bar, 12, 31);
+  lv_obj_set_size(spk_vu_bar, 212, 10);
+  lv_obj_set_style_radius(spk_vu_bar, 5, 0);
+  lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0x1E2433), 0);
+  lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xEC4899), LV_PART_INDICATOR);
+  lv_obj_set_style_radius(spk_vu_bar, 5, LV_PART_INDICATOR);
+  lv_bar_set_range(spk_vu_bar, 0, 100);
+  lv_bar_set_value(spk_vu_bar, 0, LV_ANIM_OFF);
+
+  spk_sub_lbl = ui_make_label(st_card, "Durasi rekam: 2.5 detik", &lv_font_montserrat_14, C_SUB);
+  lv_obj_set_pos(spk_sub_lbl, 12, 46);
+  lv_obj_set_width(spk_sub_lbl, 212);
+  lv_label_set_long_mode(spk_sub_lbl, LV_LABEL_LONG_DOT);
+
+  // Action Bar Bawah (sama dengan Stage 5 & 10)
+  lv_obj_t* action_bar = ui_make_card(view_speak, 0, 216, 480, 60, C_CARD, C_CARD, 0);
+  lv_obj_set_style_border_color(action_bar, lv_color_hex(0x2A3245), 0);
+  lv_obj_set_style_border_width(action_bar, 1, 0);
+
+  spk_feedback_lbl = ui_make_label(action_bar, "Ucapkan kata aksara di atas (2.5 dtk)", &lv_font_montserrat_14, C_SUB);
+  lv_obj_set_pos(spk_feedback_lbl, 18, 12);
+  lv_obj_set_width(spk_feedback_lbl, 294);
+  lv_label_set_long_mode(spk_feedback_lbl, LV_LABEL_LONG_WRAP);
+
+  spk_btn_next = ui_make_card(action_bar, 320, 9, 142, 42, lv_color_hex(0x334155), lv_color_hex(0x1E293B), 12);
+  ui_set_pressed(spk_btn_next, lv_color_hex(0x0F172A), lv_color_hex(0x0F172A));
+  lv_obj_add_event_cb(spk_btn_next, on_spk_next_click, LV_EVENT_CLICKED, NULL);
+  spk_btn_next_lbl = ui_make_label(spk_btn_next, "LEWATI " LV_SYMBOL_RIGHT, &lv_font_montserrat_14, lv_color_hex(0xFFFFFF));
+  lv_obj_center(spk_btn_next_lbl);
+
+  // Timer 60ms untuk polling status & VU meter live dari Core 0 worker
+  if (stt_poll_timer) {
+    lv_timer_delete(stt_poll_timer);
+    stt_poll_timer = nullptr;
+  }
+  stt_poll_timer = lv_timer_create(on_spk_poll_timer, 60, NULL);
+}
+
 // ---------- Stage 7: Menu Pilih Mode Pembelajaran Langsung ----------
 static void on_shuffle_questions_click(lv_event_t* e) {
   (void)e;
@@ -2453,6 +2814,15 @@ static void build_stage_mode_menu() {
   lv_obj_t* sub = ui_make_label(view_mode_menu, "Mainkan latihan mana saja, kapan saja:", &lv_font_montserrat_14, C_SUB);
   lv_obj_set_pos(sub, 18, 28);
 
+  // Tombol cepat Acak Soal di pojok kanan atas agar seluruh 9 mode tampil di grid 3x3
+  lv_obj_t* btn_shuf = ui_make_card(view_mode_menu, 360, 8, 102, 34, lv_color_hex(0x241D10), lv_color_hex(0x241D10), 10);
+  lv_obj_set_style_border_color(btn_shuf, lv_color_hex(0xFB923C), 0);
+  lv_obj_set_style_border_width(btn_shuf, 1, 0);
+  ui_set_pressed(btn_shuf, C_CARD_PR, C_CARD_PR);
+  lv_obj_add_event_cb(btn_shuf, on_shuffle_questions_click, LV_EVENT_CLICKED, NULL);
+  lv_obj_t* shuf_lbl = ui_make_label(btn_shuf, LV_SYMBOL_REFRESH " Acak", &lv_font_montserrat_14, lv_color_hex(0xFB923C));
+  lv_obj_center(shuf_lbl);
+
   struct ModeCardInfo {
     const char* name;
     const char* desc;
@@ -2469,7 +2839,7 @@ static void build_stage_mode_menu() {
     { "Memori Kartu",  "Cari pasangan",    lv_color_hex(0x14B8A6), 9 },
     { "Baca Kata",     "Baca aksara",      lv_color_hex(0xEAB308), 10 },
     { "Tebak Aksara",  "Pilihan ganda",    lv_color_hex(0x06B6D4), 5 },
-    { "Acak Soal",     "Soal baru acak",   lv_color_hex(0xFB923C), -1 }
+    { "Ucapkan!",      "Baca bersuara",    lv_color_hex(0xEC4899), 11 }
   };
 
   for (int i = 0; i < 9; i++) {
@@ -2522,6 +2892,16 @@ static void hide_all_stage_views() {
   guess_feedback_lbl = nullptr;
   guess_action_btn = nullptr;
   guess_action_lbl = nullptr;
+  spk_word_lbl = nullptr;
+  spk_meaning_lbl = nullptr;
+  spk_btn_mic = nullptr;
+  spk_btn_mic_lbl = nullptr;
+  spk_status_lbl = nullptr;
+  spk_sub_lbl = nullptr;
+  spk_vu_bar = nullptr;
+  spk_feedback_lbl = nullptr;
+  spk_btn_next = nullptr;
+  spk_btn_next_lbl = nullptr;
 
   for (int i = 0; i < 4; i++) {
     left_btns[i] = nullptr;
@@ -2560,10 +2940,11 @@ static void hide_all_stage_views() {
   if (view_vowel_intro) { lv_obj_clean(view_vowel_intro); lv_obj_add_flag(view_vowel_intro, LV_OBJ_FLAG_HIDDEN); }
   if (view_memory) { lv_obj_clean(view_memory); lv_obj_add_flag(view_memory, LV_OBJ_FLAG_HIDDEN); }
   if (view_readword) { lv_obj_clean(view_readword); lv_obj_add_flag(view_readword, LV_OBJ_FLAG_HIDDEN); }
+  if (view_speak) { lv_obj_clean(view_speak); lv_obj_add_flag(view_speak, LV_OBJ_FLAG_HIDDEN); }
 }
 
 // Alur: 0 Kartu -> 1 Pasangkan -> 2 Susun Kata -> 8 Kenali Vokal -> 3 Lab Vokal
-//       -> 4 Benar/Salah -> 9 Memori -> 10 Baca Kata -> 5 Tebak Aksara -> 6 Selesai
+//       -> 4 Benar/Salah -> 9 Memori -> 10 Baca Kata -> 5 Tebak Aksara -> 11 Ucapkan -> 6 Selesai
 static void set_stage_header(const char* info, int progress) {
   if (lbl_stage_info) lv_label_set_text(lbl_stage_info, info);
   if (bar_progress && progress >= 0) lv_bar_set_value(bar_progress, progress, LV_ANIM_ON);
@@ -2574,42 +2955,46 @@ static void show_stage(int stage) {
   hide_all_stage_views();
 
   if (stage == 0) {
-    set_stage_header("1/9 \xE2\x80\xA2 Kartu Aksara", -1);
+    set_stage_header("1/10 \xE2\x80\xA2 Kartu Aksara", -1);
     current_lesson_slide = 0;
     build_stage_lesson();
     lv_obj_clear_flag(view_lesson, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 1) {
-    set_stage_header("2/9 \xE2\x80\xA2 Pasangkan", 24);
+    set_stage_header("2/10 \xE2\x80\xA2 Pasangkan", 20);
     build_stage_match();
     lv_obj_clear_flag(view_match, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 2) {
-    set_stage_header("3/9 \xE2\x80\xA2 Susun Kata", 36);
+    set_stage_header("3/10 \xE2\x80\xA2 Susun Kata", 30);
     build_stage_word();
     lv_obj_clear_flag(view_word, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 8) {
-    set_stage_header("4/9 \xE2\x80\xA2 Kenali Vokal", 48);
+    set_stage_header("4/10 \xE2\x80\xA2 Kenali Vokal", 40);
     build_stage_vowel_intro();
     lv_obj_clear_flag(view_vowel_intro, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 3) {
-    set_stage_header("5/9 \xE2\x80\xA2 Lab Vokal", 58);
+    set_stage_header("5/10 \xE2\x80\xA2 Lab Vokal", 50);
     build_stage_vowel();
     lv_obj_clear_flag(view_vowel, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 4) {
-    set_stage_header("6/9 \xE2\x80\xA2 Benar / Salah", 68);
+    set_stage_header("6/10 \xE2\x80\xA2 Benar / Salah", 60);
     build_stage_tf();
     lv_obj_clear_flag(view_tf, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 9) {
-    set_stage_header("7/9 \xE2\x80\xA2 Memori Kartu", 78);
+    set_stage_header("7/10 \xE2\x80\xA2 Memori Kartu", 70);
     build_stage_memory();
     lv_obj_clear_flag(view_memory, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 10) {
-    set_stage_header("8/9 \xE2\x80\xA2 Baca Kata", 88);
+    set_stage_header("8/10 \xE2\x80\xA2 Baca Kata", 80);
     build_stage_readword();
     lv_obj_clear_flag(view_readword, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 5) {
-    set_stage_header("9/9 \xE2\x80\xA2 Tebak Aksara", 95);
+    set_stage_header("9/10 \xE2\x80\xA2 Tebak Aksara", 88);
     build_stage_guess();
     lv_obj_clear_flag(view_guess, LV_OBJ_FLAG_HIDDEN);
+  } else if (stage == 11) {
+    set_stage_header("10/10 \xE2\x80\xA2 Ucapkan Kata", 96);
+    build_stage_speak();
+    lv_obj_clear_flag(view_speak, LV_OBJ_FLAG_HIDDEN);
   } else if (stage == 6) {
     set_stage_header("Selesai!", 100);
     build_stage_complete();
@@ -2644,7 +3029,7 @@ static void build_learn_screen() {
   lv_obj_center(ic_close);
 
   // Label Info Stage di atas Progress Bar
-  lbl_stage_info = ui_make_label(header, "1/9 • Kartu Aksara", &lv_font_montserrat_14, C_SUB);
+  lbl_stage_info = ui_make_label(header, "1/10 • Kartu Aksara", &lv_font_montserrat_14, C_SUB);
   lv_obj_set_pos(lbl_stage_info, 58, 4);
 
   // Progress Bar ala Duolingo

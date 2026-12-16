@@ -18,3 +18,6 @@
 #define SECRET_FIREBASE_PROJECT_ID "aksarabuddy"
 #define SECRET_FIREBASE_USER_EMAIL "guru@aksarabuddy.id"
 #define SECRET_FIREBASE_USER_PASSWORD "password123"
+
+// Konfigurasi Groq Whisper Speech-to-Text (Dapatkan gratis di https://console.groq.com/keys)
+#define GROQ_API_KEY "gsk_MASUKKAN_GROQ_API_KEY_DISINI"

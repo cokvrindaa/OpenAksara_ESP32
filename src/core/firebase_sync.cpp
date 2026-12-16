@@ -1,6 +1,7 @@
 #include "firebase_sync.h"
 #include "secrets.h"
 #include "audio_player.h"
+#include "speech_stt.h"
 
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -322,8 +323,11 @@ static void firebase_sync_worker_task(void* pvParameters) {
       }
     }
 
-    // 1. Proses item antrian live (timeout 250ms)
-    if (sync_queue && xQueueReceive(sync_queue, &item, pdMS_TO_TICKS(250)) == pdTRUE) {
+    // 0b. Prioritas Speech-to-Text (INMP441 -> Groq Whisper) di Core 0 agar tidak bentrok TLS dengan Firebase
+    speech_stt_worker_poll();
+
+    // 1. Proses item antrian live (timeout 80ms agar respons tombol Mic STT instan)
+    if (!speech_stt_is_busy_or_pending() && sync_queue && xQueueReceive(sync_queue, &item, pdMS_TO_TICKS(80)) == pdTRUE) {
       if (WiFi.status() == WL_CONNECTED) {
         if (item.type == SYNC_ITEM_SUBMISSION) {
           if (!send_submission_http(item)) offline_store_item(item);
@@ -350,8 +354,8 @@ static void firebase_sync_worker_task(void* pvParameters) {
     }
     was_connected = is_connected;
 
-    // 2. Sinkronisasi otomatis Sesi Sementara begitu Wi-Fi kembali online
-    if (is_connected && firebase_sync_get_offline_count() > 0) {
+    // 2. Sinkronisasi otomatis Sesi Sementara begitu Wi-Fi kembali online (tunda jika STT sedang aktif)
+    if (is_connected && !speech_stt_is_busy_or_pending() && firebase_sync_get_offline_count() > 0) {
       if (flush_requested || last_flush_attempt == 0 || (now - last_flush_attempt >= 12000)) {
         flush_requested = false;
         SyncQueueItem pending;
