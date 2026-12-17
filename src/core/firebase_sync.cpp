@@ -178,7 +178,7 @@ static int firestore_send_json(const char* doc_subpath, const char* method, cons
 
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(12000);
+  client.setTimeout(12);
 
   HTTPClient https;
   https.setTimeout(12000);

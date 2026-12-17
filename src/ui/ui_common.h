@@ -280,19 +280,39 @@ inline void ui_trace_reset_checkpoints(TraceState *st)
 
 // Callback animasi untuk efek perayaan kejutan (celebration surprise)
 static void celebration_anim_x_cb(void* var, int32_t val) {
+  if (!var) return;
   lv_obj_set_x((lv_obj_t*)var, val);
 }
 
 static void celebration_anim_y_cb(void* var, int32_t val) {
+  if (!var) return;
   lv_obj_set_y((lv_obj_t*)var, val);
 }
 
 static void celebration_anim_opa_cb(void* var, int32_t val) {
+  if (!var) return;
   lv_obj_set_style_opa((lv_obj_t*)var, (lv_opa_t)val, 0);
 }
 
 static void celebration_watermark_bounce_cb(void* var, int32_t val) {
+  if (!var) return;
   lv_obj_align((lv_obj_t*)var, LV_ALIGN_CENTER, 0, val);
+}
+
+inline void ui_trace_delete_celebration(TraceState *st)
+{
+  if (!st || !st->celebration_layer)
+    return;
+  uint32_t cnt = lv_obj_get_child_count(st->celebration_layer);
+  for (uint32_t i = 0; i < cnt; i++)
+  {
+    lv_obj_t *child = lv_obj_get_child(st->celebration_layer, (int32_t)i);
+    if (child)
+      lv_anim_del(child, NULL);
+  }
+  lv_anim_del(st->celebration_layer, NULL);
+  lv_obj_delete(st->celebration_layer);
+  st->celebration_layer = nullptr;
 }
 
 inline void ui_trace_set_completed_visuals(TraceState *st)
@@ -300,7 +320,13 @@ inline void ui_trace_set_completed_visuals(TraceState *st)
   if (!st)
     return;
 
-  // 1. Sembunyikan coretan stylus user (coretannya di-hide)
+  // 1. Hentikan state gambar & kosongkan pointer garis SEBELUM lv_obj_clean
+  //    (mencegah use-after-free jika LV_EVENT_PRESSING masih berjalan!)
+  st->is_drawing = false;
+  st->active_seg_line = nullptr;
+  st->active_seg_start = 0;
+  st->active_seg_is_red = false;
+
   if (st->draw_layer)
   {
     lv_obj_clean(st->draw_layer); // Bebaskan heap objek lv_line coretan (dibutuhkan TLS Firebase)
@@ -344,13 +370,11 @@ inline void ui_trace_set_completed_visuals(TraceState *st)
     lv_obj_set_style_border_color(st->canvas_card, lv_color_hex(0xFACC15), 0);
     lv_obj_set_style_border_width(st->canvas_card, 3, 0);
 
-    if (st->celebration_layer)
-    {
-      lv_obj_delete(st->celebration_layer);
-      st->celebration_layer = nullptr;
-    }
+    ui_trace_delete_celebration(st);
 
     st->celebration_layer = lv_obj_create(st->canvas_card);
+    if (!st->celebration_layer)
+      return;
     lv_obj_remove_style_all(st->celebration_layer);
     lv_obj_set_size(st->celebration_layer, LV_PCT(100), LV_PCT(100));
     lv_obj_clear_flag(st->celebration_layer, LV_OBJ_FLAG_CLICKABLE);
@@ -379,6 +403,8 @@ inline void ui_trace_set_completed_visuals(TraceState *st)
     {
       lv_obj_t* sp = ui_make_label(st->celebration_layer, SPARKLE_ICONS[i],
                                    &lv_font_montserrat_14, SPARKLE_COLORS[i]);
+      if (!sp)
+        continue;
       lv_obj_set_pos(sp, cx, cy);
       lv_obj_clear_flag(sp, LV_OBJ_FLAG_CLICKABLE);
 
@@ -419,34 +445,38 @@ inline void ui_trace_set_completed_visuals(TraceState *st)
     // 5. Floating Badge Perayaan Kejutan: Lencana Emas Berpendar (Menggunakan Simbol Resmi Font)
     lv_obj_t* pill = ui_make_card(st->celebration_layer, 44, 115, 220, 32,
                                   lv_color_hex(0xF59E0B), lv_color_hex(0xD97706), 16);
-    lv_obj_set_style_border_color(pill, lv_color_hex(0xFEF08A), 0);
-    lv_obj_set_style_border_width(pill, 2, 0);
-    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    if (pill)
+    {
+      lv_obj_set_style_border_color(pill, lv_color_hex(0xFEF08A), 0);
+      lv_obj_set_style_border_width(pill, 2, 0);
+      lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t* pill_lbl = ui_make_label(pill, LV_SYMBOL_OK " SEMPURNA! +15 XP " LV_SYMBOL_CHARGE,
-                                       &lv_font_montserrat_14, lv_color_hex(0xFFFFFF));
-    lv_obj_center(pill_lbl);
+      lv_obj_t* pill_lbl = ui_make_label(pill, LV_SYMBOL_OK " SEMPURNA! +15 XP " LV_SYMBOL_CHARGE,
+                                         &lv_font_montserrat_14, lv_color_hex(0xFFFFFF));
+      if (pill_lbl)
+        lv_obj_center(pill_lbl);
 
-    // Animasi melonjak ke atas (overshoot bounce)
-    lv_anim_t ap;
-    lv_anim_init(&ap);
-    lv_anim_set_var(&ap, pill);
-    lv_anim_set_exec_cb(&ap, celebration_anim_y_cb);
-    lv_anim_set_values(&ap, 115, 90);
-    lv_anim_set_duration(&ap, 350);
-    lv_anim_set_path_cb(&ap, lv_anim_path_overshoot);
-    lv_anim_start(&ap);
+      // Animasi melonjak ke atas (overshoot bounce)
+      lv_anim_t ap;
+      lv_anim_init(&ap);
+      lv_anim_set_var(&ap, pill);
+      lv_anim_set_exec_cb(&ap, celebration_anim_y_cb);
+      lv_anim_set_values(&ap, 115, 90);
+      lv_anim_set_duration(&ap, 350);
+      lv_anim_set_path_cb(&ap, lv_anim_path_overshoot);
+      lv_anim_start(&ap);
 
-    // Fade out pill secara halus setelah 2.2 detik
-    lv_anim_t ap_fade;
-    lv_anim_init(&ap_fade);
-    lv_anim_set_var(&ap_fade, pill);
-    lv_anim_set_exec_cb(&ap_fade, celebration_anim_opa_cb);
-    lv_anim_set_values(&ap_fade, LV_OPA_COVER, LV_OPA_0);
-    lv_anim_set_delay(&ap_fade, 2200);
-    lv_anim_set_duration(&ap_fade, 400);
-    lv_anim_start(&ap_fade);
+      // Fade out pill secara halus setelah 2.2 detik
+      lv_anim_t ap_fade;
+      lv_anim_init(&ap_fade);
+      lv_anim_set_var(&ap_fade, pill);
+      lv_anim_set_exec_cb(&ap_fade, celebration_anim_opa_cb);
+      lv_anim_set_values(&ap_fade, LV_OPA_COVER, LV_OPA_0);
+      lv_anim_set_delay(&ap_fade, 2200);
+      lv_anim_set_duration(&ap_fade, 400);
+      lv_anim_start(&ap_fade);
+    }
   }
 
   // 6. Notifikasi Toast & Feedback Label (Simbol Resmi Font, Bukan Emoji)
@@ -462,11 +492,13 @@ inline void ui_trace_clear(TraceState *st)
 {
   if (!st)
     return;
-  if (st->celebration_layer)
-  {
-    lv_obj_delete(st->celebration_layer);
-    st->celebration_layer = nullptr;
-  }
+  st->is_drawing = false;
+  st->active_seg_line = nullptr;
+  st->active_seg_start = 0;
+  st->active_seg_is_red = false;
+
+  ui_trace_delete_celebration(st);
+
   if (st->canvas_card)
   {
     lv_obj_set_style_border_color(st->canvas_card, st->default_border_color, 0);
@@ -500,13 +532,6 @@ inline void ui_trace_clear(TraceState *st)
     st->pt_counts[i] = 0;
   }
   st->stroke_count = 0;
-  st->is_drawing = false;
-  st->active_seg_line = nullptr;
-  st->active_seg_start = 0;
-  st->active_seg_is_red = false;
-  st->active_seg_line = nullptr;
-  st->active_seg_start = 0;
-  st->active_seg_is_red = false;
   ui_trace_reset_checkpoints(st);
 }
 
@@ -922,6 +947,12 @@ inline void ui_trace_event_cb(lv_event_t *e)
       st->active_seg_start = 0;
       st->active_seg_is_red = false;
       ui_trace_process_point(st, rx, ry, rx, ry, false);
+      if (st->is_completed || st->is_failed)
+      {
+        st->is_drawing = false;
+        st->active_seg_line = nullptr;
+        return;
+      }
     }
   }
   else if (code == LV_EVENT_PRESSING)
@@ -947,6 +978,15 @@ inline void ui_trace_event_cb(lv_event_t *e)
           // Proses posisi stylus & periksa koridor batas garis
           ui_trace_process_point(st, rx, ry, prev_x, prev_y, true);
 
+          // WAJIB berhenti segera jika goresan baru saja selesai/gagal!
+          // (Karena ui_trace_set_completed_visuals telah menghapus seluruh lv_line di draw_layer)
+          if (st->is_completed || st->is_failed)
+          {
+            st->is_drawing = false;
+            st->active_seg_line = nullptr;
+            return;
+          }
+
           // Render segmen: gabungkan titik berurutan dengan warna sama ke 1 lv_line agar hemat RAM
           st->pt_counts[s]++;
           if (st->draw_layer)
@@ -957,6 +997,8 @@ inline void ui_trace_event_cb(lv_event_t *e)
               st->active_seg_start = count - 1;
               st->active_seg_is_red = is_red;
               st->active_seg_line = lv_line_create(st->draw_layer);
+              if (!st->active_seg_line)
+                return;
               lv_obj_clear_flag(st->active_seg_line, LV_OBJ_FLAG_CLICKABLE);
               lv_obj_set_style_line_color(st->active_seg_line,
                                           is_red ? lv_color_hex(0xEF4444) : lv_color_hex(0xFFFFFF), 0);
@@ -972,6 +1014,12 @@ inline void ui_trace_event_cb(lv_event_t *e)
   }
   else if (code == LV_EVENT_RELEASED)
   {
+    if (st->is_completed || st->is_failed)
+    {
+      st->is_drawing = false;
+      st->active_seg_line = nullptr;
+      return;
+    }
     if (st->is_drawing && st->stroke_count < MAX_TRACE_STROKES)
     {
       uint8_t s = st->stroke_count;
@@ -983,12 +1031,15 @@ inline void ui_trace_event_cb(lv_event_t *e)
         if (st->draw_layer)
         {
           lv_obj_t *seg = lv_line_create(st->draw_layer);
-          lv_obj_clear_flag(seg, LV_OBJ_FLAG_CLICKABLE);
-          lv_line_set_points(seg, &st->points[s][0], 2);
-          lv_color_t line_col = (st->segment_out_of_bounds || st->is_failed) ? lv_color_hex(0xEF4444) : lv_color_hex(0xFFFFFF);
-          lv_obj_set_style_line_color(seg, line_col, 0);
-          lv_obj_set_style_line_width(seg, 5, 0);
-          lv_obj_set_style_line_rounded(seg, true, 0);
+          if (seg)
+          {
+            lv_obj_clear_flag(seg, LV_OBJ_FLAG_CLICKABLE);
+            lv_line_set_points(seg, &st->points[s][0], 2);
+            lv_color_t line_col = (st->segment_out_of_bounds || st->is_failed) ? lv_color_hex(0xEF4444) : lv_color_hex(0xFFFFFF);
+            lv_obj_set_style_line_color(seg, line_col, 0);
+            lv_obj_set_style_line_width(seg, 5, 0);
+            lv_obj_set_style_line_rounded(seg, true, 0);
+          }
         }
       }
       st->stroke_count++;
@@ -1031,6 +1082,9 @@ inline void ui_trace_attach(TraceState *st, lv_obj_t *canvas_card)
   st->default_border_color = lv_obj_get_style_border_color(canvas_card, LV_PART_MAIN);
   st->stroke_count = 0;
   st->is_drawing = false;
+  st->active_seg_line = nullptr;
+  st->active_seg_start = 0;
+  st->active_seg_is_red = false;
   st->checkpoint_count = 0;
   st->active_checkpoint_idx = 0;
   st->tolerance_r = 18;
