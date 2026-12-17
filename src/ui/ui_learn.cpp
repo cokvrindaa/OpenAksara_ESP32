@@ -166,6 +166,8 @@ static lv_timer_t* wrong_timer = nullptr;
 static int wrong_pair_indices[2] = { -1, -1 };
 static lv_timer_t* mem_timer = nullptr;
 static lv_timer_t* stt_poll_timer = nullptr;
+static lv_timer_t* spk_cd_timer = nullptr;
+static int spk_cd_val = 0;
 
 static void cancel_all_card_anims() {
   for (int i = 0; i < 4; i++) {
@@ -190,6 +192,11 @@ static void cancel_all_learn_timers() {
     lv_timer_delete(stt_poll_timer);
     stt_poll_timer = nullptr;
   }
+  if (spk_cd_timer) {
+    lv_timer_delete(spk_cd_timer);
+    spk_cd_timer = nullptr;
+  }
+  spk_cd_val = 0;
   speech_stt_reset();
 }
 
@@ -2461,10 +2468,136 @@ static void build_stage_readword() {
 // ---------- Stage 11: Ucapkan Kata (Speech-to-Text INMP441 + Groq Whisper) ----------
 static void spk_set_mic_style(lv_color_t bg1, lv_color_t bg2, const char* txt) {
   if (!spk_btn_mic || !spk_btn_mic_lbl) return;
+  lv_anim_del(spk_btn_mic_lbl, NULL);
   lv_obj_set_style_bg_color(spk_btn_mic, bg1, 0);
   lv_obj_set_style_bg_grad_color(spk_btn_mic, bg2, 0);
+  lv_obj_set_style_text_font(spk_btn_mic_lbl, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_opa(spk_btn_mic_lbl, LV_OPA_COVER, 0);
   lv_label_set_text(spk_btn_mic_lbl, txt);
   lv_obj_center(spk_btn_mic_lbl);
+}
+
+static void spk_cd_anim_y_cb(void* var, int32_t val) {
+  lv_obj_t* obj = (lv_obj_t*)var;
+  if (!obj) return;
+  lv_obj_align(obj, LV_ALIGN_CENTER, 0, val);
+}
+
+static void spk_cd_anim_opa_cb(void* var, int32_t val) {
+  lv_obj_t* obj = (lv_obj_t*)var;
+  if (!obj) return;
+  lv_obj_set_style_text_opa(obj, (lv_opa_t)val, 0);
+}
+
+static void spk_start_stt_now() {
+  // Rakit prompt pendek 4 kandidat acak (target + 3 pengecoh) agar akurasi maksimal tanpa halusinasi
+  int cand[4];
+  cand[0] = spk_word_idx;
+  int others[19];
+  int on = 0;
+  for (int i = 0; i < 20; i++) {
+    if (i != spk_word_idx) others[on++] = i;
+  }
+  shuffle_ints(others, on);
+  for (int i = 0; i < 3; i++) cand[1 + i] = others[i];
+  shuffle_ints(cand, 4);
+
+  char prompt[96];
+  snprintf(prompt, sizeof(prompt), "%s%s, %s%s, %s%s, %s%s",
+           WORD_BANK[cand[0]].syl1, WORD_BANK[cand[0]].syl2,
+           WORD_BANK[cand[1]].syl1, WORD_BANK[cand[1]].syl2,
+           WORD_BANK[cand[2]].syl1, WORD_BANK[cand[2]].syl2,
+           WORD_BANK[cand[3]].syl1, WORD_BANK[cand[3]].syl2);
+  speech_stt_start(prompt);
+}
+
+static void spk_render_countdown_step(int num) {
+  if (!spk_btn_mic || !spk_btn_mic_lbl) return;
+
+  lv_color_t c1, c2;
+  if (num >= 4) {
+    c1 = lv_color_hex(0x0EA5E9);
+    c2 = lv_color_hex(0x0284C7);
+  } else if (num >= 2) {
+    c1 = lv_color_hex(0xF59E0B);
+    c2 = lv_color_hex(0xD97706);
+  } else {
+    c1 = lv_color_hex(0xF97316);
+    c2 = lv_color_hex(0xEA580C);
+  }
+
+  lv_anim_del(spk_btn_mic_lbl, NULL);
+  lv_obj_set_style_bg_color(spk_btn_mic, c1, 0);
+  lv_obj_set_style_bg_grad_color(spk_btn_mic, c2, 0);
+  lv_obj_set_style_text_font(spk_btn_mic_lbl, &lv_font_montserrat_28, 0);
+
+  char nbuf[8];
+  snprintf(nbuf, sizeof(nbuf), "%d", num);
+  lv_label_set_text(spk_btn_mic_lbl, nbuf);
+  lv_obj_align(spk_btn_mic_lbl, LV_ALIGN_CENTER, 0, -14);
+
+  // Animasi pop-in angka (drop-bounce + fade-in, 0 byte RAM ekstra)
+  lv_anim_t ay;
+  lv_anim_init(&ay);
+  lv_anim_set_var(&ay, spk_btn_mic_lbl);
+  lv_anim_set_values(&ay, -14, 0);
+  lv_anim_set_duration(&ay, 240);
+  lv_anim_set_path_cb(&ay, lv_anim_path_overshoot);
+  lv_anim_set_exec_cb(&ay, spk_cd_anim_y_cb);
+  lv_anim_start(&ay);
+
+  lv_anim_t ao;
+  lv_anim_init(&ao);
+  lv_anim_set_var(&ao, spk_btn_mic_lbl);
+  lv_anim_set_values(&ao, 60, 255);
+  lv_anim_set_duration(&ao, 200);
+  lv_anim_set_exec_cb(&ao, spk_cd_anim_opa_cb);
+  lv_anim_start(&ao);
+
+  if (spk_status_lbl) {
+    char sbuf[40];
+    snprintf(sbuf, sizeof(sbuf), "Bersiap dalam %d...", num);
+    lv_label_set_text(spk_status_lbl, sbuf);
+    lv_obj_set_style_text_color(spk_status_lbl, c1, 0);
+  }
+  if (spk_vu_bar) {
+    lv_obj_set_style_bg_color(spk_vu_bar, c1, LV_PART_INDICATOR);
+    lv_bar_set_value(spk_vu_bar, num * 20, LV_ANIM_ON);
+  }
+  if (spk_sub_lbl) {
+    lv_label_set_text(spk_sub_lbl, (num >= 3) ? "Baca aksara di atas dulu" : "Tarik napas, siap ucapkan!");
+    lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
+  }
+  if (spk_feedback_lbl) {
+    char fbuf[64];
+    snprintf(fbuf, sizeof(fbuf), "Hitung mundur: mulai rekam dalam %d detik...", num);
+    lv_label_set_text(spk_feedback_lbl, fbuf);
+    lv_obj_set_style_text_color(spk_feedback_lbl, c1, 0);
+  }
+}
+
+static void on_spk_countdown_timer(lv_timer_t* t) {
+  (void)t;
+  if (!view_speak || lv_obj_has_flag(view_speak, LV_OBJ_FLAG_HIDDEN) || !spk_btn_mic) {
+    if (spk_cd_timer) {
+      lv_timer_delete(spk_cd_timer);
+      spk_cd_timer = nullptr;
+    }
+    spk_cd_val = 0;
+    return;
+  }
+
+  spk_cd_val--;
+  if (spk_cd_val >= 1) {
+    spk_render_countdown_step(spk_cd_val);
+  } else {
+    if (spk_cd_timer) {
+      lv_timer_delete(spk_cd_timer);
+      spk_cd_timer = nullptr;
+    }
+    spk_cd_val = 0;
+    spk_start_stt_now();
+  }
 }
 
 static void spk_refresh_word_ui() {
@@ -2494,8 +2627,9 @@ static void on_spk_poll_timer(lv_timer_t* t) {
       lv_bar_set_value(spk_vu_bar, speech_stt_get_level(), LV_ANIM_OFF);
     }
     if (spk_sub_lbl) {
-      char pbuf[32];
-      snprintf(pbuf, sizeof(pbuf), "Merekam: %d%%", speech_stt_get_progress());
+      char pbuf[36];
+      snprintf(pbuf, sizeof(pbuf), "Ch%d \xE2\x80\xA2 Rekam: %d%%",
+               speech_stt_get_active_channel(), speech_stt_get_progress());
       lv_label_set_text(spk_sub_lbl, pbuf);
     }
   }
@@ -2504,13 +2638,13 @@ static void on_spk_poll_timer(lv_timer_t* t) {
   spk_last_state = st;
 
   if (st == STT_CONNECTING) {
-    spk_set_mic_style(lv_color_hex(0xD97706), lv_color_hex(0xB45309), "HUBUNGKAN...");
+    spk_set_mic_style(lv_color_hex(0xD97706), lv_color_hex(0xB45309), "SIAP...");
     if (spk_status_lbl) {
-      lv_label_set_text(spk_status_lbl, "Menghubungkan Groq...");
+      lv_label_set_text(spk_status_lbl, "Menyiapkan mikrofon...");
       lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xF59E0B), 0);
     }
     if (spk_sub_lbl) {
-      lv_label_set_text(spk_sub_lbl, "Siapkan suara Anda...");
+      lv_label_set_text(spk_sub_lbl, "Sebentar lagi merekam...");
       lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
     }
     if (spk_vu_bar) {
@@ -2518,7 +2652,7 @@ static void on_spk_poll_timer(lv_timer_t* t) {
       lv_bar_set_value(spk_vu_bar, 0, LV_ANIM_OFF);
     }
     if (spk_feedback_lbl) {
-      lv_label_set_text(spk_feedback_lbl, "Menyiapkan koneksi Groq Whisper...");
+      lv_label_set_text(spk_feedback_lbl, "Bersiap ucapkan kata aksara di atas...");
       lv_obj_set_style_text_color(spk_feedback_lbl, C_SUB, 0);
     }
   } else if (st == STT_RECORDING) {
@@ -2531,22 +2665,26 @@ static void on_spk_poll_timer(lv_timer_t* t) {
       lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xEF4444), LV_PART_INDICATOR);
     }
     if (spk_feedback_lbl) {
-      lv_label_set_text(spk_feedback_lbl, "Bicara jelas ke arah mikrofon (2.5 dtk)");
+      lv_label_set_text(spk_feedback_lbl, "Bicara jelas (otomatis berhenti selesai bicara)");
       lv_obj_set_style_text_color(spk_feedback_lbl, lv_color_hex(0xF59E0B), 0);
     }
   } else if (st == STT_PROCESSING) {
     spk_set_mic_style(lv_color_hex(0x9333EA), lv_color_hex(0x7E22CE), "MEMERIKSA...");
     if (spk_status_lbl) {
-      lv_label_set_text(spk_status_lbl, "Memproses ucapan...");
+      lv_label_set_text(spk_status_lbl, "Menganalisis ucapan...");
       lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xC084FC), 0);
     }
     if (spk_sub_lbl) {
-      lv_label_set_text(spk_sub_lbl, "Menunggu hasil Groq...");
+      lv_label_set_text(spk_sub_lbl, "Groq Whisper Large-v3...");
       lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
     }
     if (spk_vu_bar) {
       lv_obj_set_style_bg_color(spk_vu_bar, lv_color_hex(0xA855F7), LV_PART_INDICATOR);
       lv_bar_set_value(spk_vu_bar, 100, LV_ANIM_OFF);
+    }
+    if (spk_feedback_lbl) {
+      lv_label_set_text(spk_feedback_lbl, "Mengirim audio bersih ke Groq AI...");
+      lv_obj_set_style_text_color(spk_feedback_lbl, C_SUB, 0);
     }
   } else if (st == STT_DONE) {
     spk_set_mic_style(lv_color_hex(0xEC4899), lv_color_hex(0xDB2777), LV_SYMBOL_AUDIO " UCAPKAN LAGI");
@@ -2609,13 +2747,15 @@ static void on_spk_poll_timer(lv_timer_t* t) {
     spk_set_mic_style(lv_color_hex(0xEC4899), lv_color_hex(0xDB2777), LV_SYMBOL_AUDIO " COBA LAGI");
     audio_play(SOUND_ERROR);
     char err_buf[96];
+    char hint_buf[64];
     speech_stt_get_error(err_buf, sizeof(err_buf));
+    speech_stt_get_hint(hint_buf, sizeof(hint_buf));
     if (spk_status_lbl) {
       lv_label_set_text(spk_status_lbl, err_buf);
       lv_obj_set_style_text_color(spk_status_lbl, lv_color_hex(0xF87171), 0);
     }
     if (spk_sub_lbl) {
-      lv_label_set_text(spk_sub_lbl, "Cek Wi-Fi & GROQ_API_KEY");
+      lv_label_set_text(spk_sub_lbl, hint_buf[0] ? hint_buf : "Coba ulangi atau cek mic");
       lv_obj_set_style_text_color(spk_sub_lbl, C_SUB, 0);
     }
     if (spk_vu_bar) {
@@ -2631,7 +2771,7 @@ static void on_spk_poll_timer(lv_timer_t* t) {
 
 static void on_spk_mic_click(lv_event_t* e) {
   (void)e;
-  if (speech_stt_is_busy_or_pending()) return;
+  if (spk_cd_timer != nullptr || speech_stt_is_busy_or_pending()) return;
 
   if (!firebase_sync_is_connected()) {
     audio_play(SOUND_ERROR);
@@ -2643,16 +2783,24 @@ static void on_spk_mic_click(lv_event_t* e) {
     return;
   }
 
-  // Jangan putar SOUND_CLICK agar speaker tidak masuk ke mikrofon saat mulai rekam
-  const char* prompt =
-      "Kata aksara Jawa Bali: baca, mata, naga, raja, kaca, saya, daya, lara, "
-      "pada, jala, wana, gaya, hana, cara, tala, bata, mana, sapa, kaya, nama.";
-  speech_stt_start(prompt);
+  // Bunyi klik aman di awal (5 detik sebelum mic mulai rekam)
+  audio_play(SOUND_CLICK);
+
+  // Mulai animasi hitung mundur 5 -> 4 -> 3 -> 2 -> 1 sebelum merekam!
+  spk_cd_val = 5;
+  spk_render_countdown_step(spk_cd_val);
+  spk_cd_timer = lv_timer_create(on_spk_countdown_timer, 900, NULL);
 }
 
 static void on_spk_change_word_click(lv_event_t* e) {
   (void)e;
   if (speech_stt_is_busy_or_pending()) return;
+
+  if (spk_cd_timer) {
+    lv_timer_delete(spk_cd_timer);
+    spk_cd_timer = nullptr;
+  }
+  spk_cd_val = 0;
 
   audio_play(SOUND_NODE);
   int next_idx;
@@ -2748,7 +2896,7 @@ static void build_stage_speak() {
   spk_status_lbl = ui_make_label(st_card, wifi_ok ? "Tekan tombol lalu ucapkan" : "Wi-Fi belum terhubung",
                                  &lv_font_montserrat_14, wifi_ok ? C_TEXT : lv_color_hex(0xF59E0B));
   lv_obj_set_pos(spk_status_lbl, 12, 8);
-  lv_obj_set_width(spk_status_lbl, 212);
+  lv_obj_set_size(spk_status_lbl, 212, 18);
   lv_label_set_long_mode(spk_status_lbl, LV_LABEL_LONG_DOT);
 
   spk_vu_bar = lv_bar_create(st_card);
@@ -2763,7 +2911,7 @@ static void build_stage_speak() {
 
   spk_sub_lbl = ui_make_label(st_card, "Durasi rekam: 2.5 detik", &lv_font_montserrat_14, C_SUB);
   lv_obj_set_pos(spk_sub_lbl, 12, 46);
-  lv_obj_set_width(spk_sub_lbl, 212);
+  lv_obj_set_size(spk_sub_lbl, 212, 18);
   lv_label_set_long_mode(spk_sub_lbl, LV_LABEL_LONG_DOT);
 
   // Action Bar Bawah (sama dengan Stage 5 & 10)
@@ -2871,6 +3019,7 @@ static void build_stage_mode_menu() {
 static void hide_all_stage_views() {
   cancel_all_card_anims();
   cancel_all_learn_timers();
+  if (spk_btn_mic_lbl) lv_anim_del(spk_btn_mic_lbl, NULL);
 
   btn_tall_next = nullptr;
   btn_start_practice = nullptr;

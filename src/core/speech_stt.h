@@ -41,6 +41,9 @@ int speech_stt_get_level();     // Level suara 0..100 untuk VU meter live
 int speech_stt_get_progress();  // Progres rekaman 0..100%
 void speech_stt_get_text(char* out, size_t len);
 void speech_stt_get_error(char* out, size_t len);
+void speech_stt_get_hint(char* out, size_t len);
+int speech_stt_get_active_channel(); // 0 = Ch0, 1 = Ch1
+int32_t speech_stt_get_last_peak();  // Peak audio terakhir (0..32767)
 
 // Helper pencocokan pelafalan kata aksara (abaikan huruf besar, spasi, & tanda baca)
 bool speech_stt_match_word(const char* spoken_text, const char* syl1, const char* syl2);
